@@ -1,0 +1,10 @@
+[package]
+name = "anchor-pipewire"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Zero-bindgen runtime-loaded libpipewire-0.3 video capture and virtual camera sink for Anchor"
+repository = "https://github.com/anchor-software-org/anchor-pipewire"
+
+[dependencies]
+libc = "0.2"
