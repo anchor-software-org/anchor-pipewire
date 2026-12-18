@@ -6,6 +6,7 @@
 //! where PipeWire is absent.
 
 use std::{
+    collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int, c_void},
     os::fd::{FromRawFd, OwnedFd, RawFd},
     ptr,
@@ -65,6 +66,61 @@ pub struct PipeWireFrame {
     pub seq: u64,
 }
 
+/// Raw PCM sample format negotiated on a PipeWire audio stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioSampleFormat {
+    S16Le,
+    F32Le,
+}
+
+impl AudioSampleFormat {
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::F32Le => 4,
+        }
+    }
+
+    const fn to_spa(self) -> u32 {
+        match self {
+            Self::S16Le => SPA_AUDIO_FORMAT_S16_LE,
+            Self::F32Le => SPA_AUDIO_FORMAT_F32_LE,
+        }
+    }
+
+    const fn from_spa(spa_fmt: u32) -> Option<Self> {
+        match spa_fmt {
+            SPA_AUDIO_FORMAT_S16_LE => Some(Self::S16Le),
+            SPA_AUDIO_FORMAT_F32_LE => Some(Self::F32Le),
+            _ => None,
+        }
+    }
+}
+
+/// Configuration for a PipeWire PCM audio stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioConfig {
+    pub format: AudioSampleFormat,
+    pub sample_rate: u32,
+    pub channels: u32,
+}
+
+impl AudioConfig {
+    pub const fn bytes_per_frame(&self) -> usize {
+        self.format.bytes_per_sample() * (self.channels as usize)
+    }
+}
+
+/// One captured raw PCM audio chunk from [`PipeWireAudioCapture`].
+#[derive(Clone, Debug)]
+pub struct PipeWireAudioChunk {
+    pub data: Vec<u8>,
+    pub format: AudioSampleFormat,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub seq: u64,
+}
+
 /// Returns `true` if `libpipewire-0.3.so.0` can be loaded at runtime.
 pub fn is_available() -> bool {
     PipeWireLib::load().is_ok()
@@ -96,11 +152,15 @@ const SPA_PARAM_BUFFERS_BUFFERS: u32 = 1;
 const SPA_PARAM_BUFFERS_BLOCKS: u32 = 2;
 const SPA_PARAM_BUFFERS_DATA_TYPE: u32 = 6;
 
+const SPA_MEDIA_TYPE_AUDIO: u32 = 1;
 const SPA_MEDIA_TYPE_VIDEO: u32 = 2;
 const SPA_MEDIA_SUBTYPE_RAW: u32 = 1;
 
 const SPA_FORMAT_MEDIA_TYPE: u32 = 1;
 const SPA_FORMAT_MEDIA_SUBTYPE: u32 = 2;
+const SPA_FORMAT_AUDIO_FORMAT: u32 = 0x10001;
+const SPA_FORMAT_AUDIO_RATE: u32 = 0x10003;
+const SPA_FORMAT_AUDIO_CHANNELS: u32 = 0x10004;
 const SPA_FORMAT_VIDEO_FORMAT: u32 = 0x20001;
 const SPA_FORMAT_VIDEO_MODIFIER: u32 = 0x20002;
 const SPA_FORMAT_VIDEO_SIZE: u32 = 0x20003;
@@ -108,6 +168,9 @@ const SPA_FORMAT_VIDEO_FRAMERATE: u32 = 0x20004;
 
 const SPA_POD_PROP_FLAG_MANDATORY: u32 = 1 << 3;
 const SPA_POD_PROP_FLAG_DONT_FIXATE: u32 = 1 << 4;
+
+const SPA_AUDIO_FORMAT_S16_LE: u32 = 0x103;
+const SPA_AUDIO_FORMAT_F32_LE: u32 = 0x11b;
 
 const SPA_VIDEO_FORMAT_I420: u32 = 2;
 const SPA_VIDEO_FORMAT_RGBX: u32 = 7;
@@ -863,6 +926,70 @@ fn parse_spa_buffers_param_pod(bytes: &[u8]) -> Option<ParsedBuffersParam> {
     })
 }
 
+fn build_audio_format_pod(config: AudioConfig) -> AlignedPod {
+    let mut body = Vec::with_capacity(160);
+    push_u32(&mut body, SPA_TYPE_OBJECT_FORMAT);
+    push_u32(&mut body, SPA_PARAM_ENUM_FORMAT);
+    push_prop_id(&mut body, SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_AUDIO);
+    push_prop_id(&mut body, SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+    push_prop_id(&mut body, SPA_FORMAT_AUDIO_FORMAT, config.format.to_spa());
+    push_prop_int(&mut body, SPA_FORMAT_AUDIO_RATE, config.sample_rate as i32);
+    push_prop_int(&mut body, SPA_FORMAT_AUDIO_CHANNELS, config.channels as i32);
+    wrap_object_pod(body)
+}
+
+fn parse_spa_audio_format_pod(bytes: &[u8]) -> Option<AudioConfig> {
+    let body_size = read_u32_ne(bytes, 0)? as usize;
+    if read_u32_ne(bytes, 4)? != SPA_TYPE_OBJECT || read_u32_ne(bytes, 8)? != SPA_TYPE_OBJECT_FORMAT
+    {
+        return None;
+    }
+    let end = (8 + body_size).min(bytes.len());
+    let mut pos = 16;
+    let mut format = None;
+    let mut sample_rate = 0u32;
+    let mut channels = 0u32;
+
+    while pos + 16 <= end {
+        let key = read_u32_ne(bytes, pos)?;
+        let val_size = read_u32_ne(bytes, pos + 8)? as usize;
+        let val_type = read_u32_ne(bytes, pos + 12)?;
+        let val_off = pos + 16;
+        if val_off + val_size > end {
+            break;
+        }
+        match (key, val_type) {
+            (SPA_FORMAT_AUDIO_FORMAT, SPA_TYPE_ID) if val_size >= 4 => {
+                format = read_u32_ne(bytes, val_off).and_then(AudioSampleFormat::from_spa);
+            }
+            (SPA_FORMAT_AUDIO_FORMAT, SPA_TYPE_CHOICE) if val_size >= 20 => {
+                format = read_u32_ne(bytes, val_off + 16).and_then(AudioSampleFormat::from_spa);
+            }
+            (SPA_FORMAT_AUDIO_RATE, SPA_TYPE_INT) if val_size >= 4 => {
+                sample_rate = read_u32_ne(bytes, val_off).unwrap_or(0);
+            }
+            (SPA_FORMAT_AUDIO_RATE, SPA_TYPE_CHOICE) if val_size >= 20 => {
+                sample_rate = read_u32_ne(bytes, val_off + 16).unwrap_or(0);
+            }
+            (SPA_FORMAT_AUDIO_CHANNELS, SPA_TYPE_INT) if val_size >= 4 => {
+                channels = read_u32_ne(bytes, val_off).unwrap_or(0);
+            }
+            (SPA_FORMAT_AUDIO_CHANNELS, SPA_TYPE_CHOICE) if val_size >= 20 => {
+                channels = read_u32_ne(bytes, val_off + 16).unwrap_or(0);
+            }
+            _ => {}
+        }
+        pos = pos.saturating_add((16 + val_size + 7) & !7);
+    }
+
+    let format = format?;
+    (sample_rate > 0 && channels > 0).then_some(AudioConfig {
+        format,
+        sample_rate,
+        channels,
+    })
+}
+
 // ── PipeWireVideoStream ─────────────────────────────────────────────────────
 
 struct StreamShared {
@@ -1485,6 +1612,664 @@ impl Drop for PipeWireCameraSink {
     }
 }
 
+// ── Audio jitter ring buffer ────────────────────────────────────────────────
+
+struct AudioRingBuffer {
+    buf: Vec<u8>,
+    read_pos: usize,
+    write_pos: usize,
+    len: usize,
+    frame_bytes: usize,
+}
+
+impl AudioRingBuffer {
+    fn new(capacity: usize, frame_bytes: usize) -> Self {
+        let frame_bytes = frame_bytes.max(1);
+        let aligned_cap = (capacity / frame_bytes).max(1) * frame_bytes;
+        Self {
+            buf: vec![0u8; aligned_cap],
+            read_pos: 0,
+            write_pos: 0,
+            len: 0,
+            frame_bytes,
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, data: &[u8]) {
+        if data.is_empty() || self.buf.is_empty() {
+            return;
+        }
+        let cap = self.buf.len();
+        let src = if data.len() >= cap {
+            // Keep the most recent capacity bytes, aligned to a frame boundary.
+            let tail = &data[data.len() - cap..];
+            self.read_pos = 0;
+            self.write_pos = 0;
+            self.len = 0;
+            tail
+        } else {
+            let overflow = (self.len + data.len()).saturating_sub(cap);
+            if overflow > 0 {
+                let aligned_drop = overflow
+                    .div_ceil(self.frame_bytes)
+                    .saturating_mul(self.frame_bytes)
+                    .min(self.len);
+                self.read_pos = (self.read_pos + aligned_drop) % cap;
+                self.len -= aligned_drop;
+            }
+            data
+        };
+
+        let first = src.len().min(cap - self.write_pos);
+        self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&src[..first]);
+        let rem = src.len() - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&src[first..]);
+        }
+        self.write_pos = (self.write_pos + src.len()) % cap;
+        self.len += src.len();
+    }
+
+    /// Drain up to `out.len()` bytes into `out`, filling any underrun tail with
+    /// silence (`0u8`). Returns the number of real PCM bytes drained.
+    fn drain(&mut self, out: &mut [u8]) -> usize {
+        let cap = self.buf.len();
+        let to_read = out.len().min(self.len);
+        if to_read > 0 {
+            let first = to_read.min(cap - self.read_pos);
+            out[..first].copy_from_slice(&self.buf[self.read_pos..self.read_pos + first]);
+            let rem = to_read - first;
+            if rem > 0 {
+                out[first..to_read].copy_from_slice(&self.buf[..rem]);
+            }
+            self.read_pos = (self.read_pos + to_read) % cap;
+            self.len -= to_read;
+        }
+        if to_read < out.len() {
+            out[to_read..].fill(0);
+        }
+        to_read
+    }
+}
+
+// ── PipeWireAudioSink (Virtual Microphone) ──────────────────────────────────
+
+struct AudioSinkShared {
+    lib: &'static PipeWireLib,
+    stream_ptr: AtomicU64,
+    config: AudioConfig,
+    ring: Mutex<AudioRingBuffer>,
+    stopped: AtomicBool,
+}
+
+unsafe extern "C" fn on_pw_audio_sink_process(data: *mut c_void) {
+    let shared = unsafe { &*(data as *const AudioSinkShared) };
+    let stream_raw = shared.stream_ptr.load(Ordering::Acquire) as *mut c_void;
+    if stream_raw.is_null() || shared.stopped.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let pw_buf = unsafe { (shared.lib.pw_stream_dequeue_buffer)(stream_raw) };
+    if pw_buf.is_null() {
+        return;
+    }
+
+    let spa_buf = unsafe { (*pw_buf).buffer };
+    if !spa_buf.is_null() && unsafe { (*spa_buf).n_datas } > 0 {
+        let spa_data = unsafe { &mut *(*spa_buf).datas };
+        let frame_bytes = shared.config.bytes_per_frame().max(1);
+        let max_frames = (spa_data.maxsize as usize) / frame_bytes;
+        let requested_frames = unsafe { (*pw_buf).requested } as usize;
+        let default_frames = ((shared.config.sample_rate as usize) / 50).max(1); // 20ms quantum
+        let frames = if requested_frames > 0 {
+            requested_frames.min(max_frames)
+        } else {
+            default_frames.min(max_frames)
+        };
+        let byte_len = frames * frame_bytes;
+
+        if !spa_data.data.is_null() && byte_len > 0 {
+            let dst = unsafe { std::slice::from_raw_parts_mut(spa_data.data.cast::<u8>(), byte_len) };
+            if let Ok(mut ring) = shared.ring.lock() {
+                ring.drain(dst);
+            } else {
+                dst.fill(0);
+            }
+            if !spa_data.chunk.is_null() {
+                let chunk = unsafe { &mut *spa_data.chunk };
+                chunk.offset = 0;
+                chunk.size = byte_len as u32;
+                chunk.stride = frame_bytes as i32;
+                chunk.flags = 0;
+            }
+            unsafe {
+                (*pw_buf).size = frames as u64;
+            }
+        }
+    }
+
+    unsafe {
+        (shared.lib.pw_stream_queue_buffer)(stream_raw, pw_buf);
+    }
+}
+
+/// Unprivileged PipeWire `Audio/Source` virtual microphone ("Anchor Microphone").
+pub struct PipeWireAudioSink {
+    lib: &'static PipeWireLib,
+    thread_loop: *mut c_void,
+    context: *mut c_void,
+    core: *mut c_void,
+    stream: *mut c_void,
+    _hook: Box<SpaHook>,
+    _events: Box<PwStreamEvents>,
+    shared: Arc<AudioSinkShared>,
+}
+
+unsafe impl Send for PipeWireAudioSink {}
+unsafe impl Sync for PipeWireAudioSink {}
+
+impl PipeWireAudioSink {
+    /// Create a new virtual microphone source with the given PCM `config`.
+    pub fn new(config: AudioConfig) -> Result<Self, String> {
+        if config.sample_rate == 0 || config.channels == 0 {
+            return Err("invalid audio config: sample_rate and channels must be > 0".into());
+        }
+        let lib = PipeWireLib::load()?;
+        // ~200ms bounded jitter buffer.
+        let frame_bytes = config.bytes_per_frame().max(1);
+        let ring_cap = ((config.sample_rate as usize) / 5).max(256) * frame_bytes;
+        let shared = Arc::new(AudioSinkShared {
+            lib,
+            stream_ptr: AtomicU64::new(0),
+            config,
+            ring: Mutex::new(AudioRingBuffer::new(ring_cap, frame_bytes)),
+            stopped: AtomicBool::new(false),
+        });
+
+        let loop_name = CString::new("anchor-pw-mic").unwrap();
+        let thread_loop = unsafe { (lib.pw_thread_loop_new)(loop_name.as_ptr(), ptr::null()) };
+        if thread_loop.is_null() {
+            return Err("pw_thread_loop_new failed for virtual microphone".into());
+        }
+
+        let pw_loop = unsafe { (lib.pw_thread_loop_get_loop)(thread_loop) };
+        let context = unsafe { (lib.pw_context_new)(pw_loop, ptr::null_mut(), 0) };
+        if context.is_null() {
+            unsafe { (lib.pw_thread_loop_destroy)(thread_loop) };
+            return Err("pw_context_new failed for virtual microphone".into());
+        }
+
+        let core = unsafe { (lib.pw_context_connect)(context, ptr::null_mut(), 0) };
+        if core.is_null() {
+            unsafe {
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err("could not connect to PipeWire daemon for virtual microphone".into());
+        }
+
+        let props_str = CString::new(format!(
+            "media.type=Audio media.category=Source media.role=Communication media.class=Audio/Source node.name=anchor_mic node.description=\"Anchor Microphone\" audio.rate={} audio.channels={}",
+            config.sample_rate, config.channels
+        ))
+        .unwrap();
+        let props = unsafe { (lib.pw_properties_new_string)(props_str.as_ptr()) };
+        let stream_name = CString::new("Anchor Microphone").unwrap();
+        let stream = unsafe { (lib.pw_stream_new)(core, stream_name.as_ptr(), props) };
+        if stream.is_null() {
+            unsafe {
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err("pw_stream_new failed for virtual microphone".into());
+        }
+        shared.stream_ptr.store(stream as u64, Ordering::Release);
+
+        let mut hook = Box::new(SpaHook::default());
+        let events = Box::new(PwStreamEvents {
+            version: PW_VERSION_STREAM_EVENTS,
+            destroy: None,
+            state_changed: None,
+            control_info: None,
+            io_changed: None,
+            param_changed: None,
+            add_buffer: None,
+            remove_buffer: None,
+            process: Some(on_pw_audio_sink_process),
+            drained: None,
+            command: None,
+            trigger_done: None,
+        });
+
+        let user_data = Arc::as_ptr(&shared) as *mut c_void;
+        unsafe {
+            (lib.pw_stream_add_listener)(stream, hook.as_mut(), events.as_ref(), user_data);
+        }
+
+        let format_pod = build_audio_format_pod(config);
+        let params = [format_pod.as_ptr()];
+        let connect_rc = unsafe {
+            (lib.pw_stream_connect)(
+                stream,
+                SPA_DIRECTION_OUTPUT,
+                PW_ID_ANY,
+                PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_DRIVER,
+                params.as_ptr(),
+                params.len() as u32,
+            )
+        };
+        if connect_rc < 0 {
+            unsafe {
+                (lib.pw_stream_destroy)(stream);
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err(format!(
+                "pw_stream_connect failed for virtual microphone (rc={connect_rc})"
+            ));
+        }
+
+        let start_rc = unsafe { (lib.pw_thread_loop_start)(thread_loop) };
+        if start_rc < 0 {
+            unsafe {
+                (lib.pw_stream_disconnect)(stream);
+                (lib.pw_stream_destroy)(stream);
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err(format!(
+                "pw_thread_loop_start failed for virtual microphone (rc={start_rc})"
+            ));
+        }
+
+        Ok(Self {
+            lib,
+            thread_loop,
+            context,
+            core,
+            stream,
+            _hook: hook,
+            _events: events,
+            shared,
+        })
+    }
+
+    /// Push raw PCM samples matching this sink's [`AudioConfig`] into the jitter buffer.
+    pub fn push_pcm(&self, pcm: &[u8]) {
+        if let Ok(mut ring) = self.shared.ring.lock() {
+            ring.push(pcm);
+        }
+    }
+
+    /// Return the configured audio format.
+    pub fn config(&self) -> AudioConfig {
+        self.shared.config
+    }
+}
+
+impl Drop for PipeWireAudioSink {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        unsafe {
+            (self.lib.pw_thread_loop_stop)(self.thread_loop);
+            (self.lib.pw_thread_loop_lock)(self.thread_loop);
+            (self.lib.pw_stream_disconnect)(self.stream);
+            (self.lib.pw_stream_destroy)(self.stream);
+            (self.lib.pw_core_disconnect)(self.core);
+            (self.lib.pw_context_destroy)(self.context);
+            (self.lib.pw_thread_loop_unlock)(self.thread_loop);
+            (self.lib.pw_thread_loop_destroy)(self.thread_loop);
+        }
+    }
+}
+
+// ── PipeWireAudioCapture (Desktop Audio Monitor Loopback) ───────────────────
+
+const MAX_CAPTURE_CHUNKS: usize = 32;
+
+struct AudioCaptureShared {
+    lib: &'static PipeWireLib,
+    stream_ptr: AtomicU64,
+    negotiated: Mutex<AudioConfig>,
+    queue: Mutex<VecDeque<PipeWireAudioChunk>>,
+    chunk_ready: Condvar,
+    error: Mutex<Option<String>>,
+    stopped: AtomicBool,
+    seq: AtomicU64,
+}
+
+unsafe extern "C" fn on_pw_audio_capture_state_changed(
+    data: *mut c_void,
+    _old: c_int,
+    state: c_int,
+    err: *const c_char,
+) {
+    let shared = unsafe { &*(data as *const AudioCaptureShared) };
+    if state == PW_STREAM_STATE_ERROR {
+        let msg = if err.is_null() {
+            "PipeWire audio capture stream entered error state".to_string()
+        } else {
+            unsafe { CStr::from_ptr(err) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        if let Ok(mut g) = shared.error.lock() {
+            *g = Some(msg);
+        }
+        shared.chunk_ready.notify_all();
+    }
+}
+
+unsafe extern "C" fn on_pw_audio_capture_param_changed(
+    data: *mut c_void,
+    id: u32,
+    param: *const c_void,
+) {
+    if id != SPA_PARAM_FORMAT || param.is_null() {
+        return;
+    }
+    let shared = unsafe { &*(data as *const AudioCaptureShared) };
+    let header = unsafe { std::slice::from_raw_parts(param.cast::<u8>(), 8) };
+    let Some(body_size) = read_u32_ne(header, 0) else {
+        return;
+    };
+    let total = 8usize.saturating_add(body_size as usize);
+    if total > 64 * 1024 {
+        return;
+    }
+    let full = unsafe { std::slice::from_raw_parts(param.cast::<u8>(), total) };
+    if let Some(cfg) = parse_spa_audio_format_pod(full)
+        && let Ok(mut g) = shared.negotiated.lock()
+    {
+        *g = cfg;
+    }
+}
+
+unsafe extern "C" fn on_pw_audio_capture_process(data: *mut c_void) {
+    let shared = unsafe { &*(data as *const AudioCaptureShared) };
+    let stream_raw = shared.stream_ptr.load(Ordering::Acquire) as *mut c_void;
+    if stream_raw.is_null() || shared.stopped.load(Ordering::Relaxed) {
+        return;
+    }
+
+    let pw_buf = unsafe { (shared.lib.pw_stream_dequeue_buffer)(stream_raw) };
+    if pw_buf.is_null() {
+        return;
+    }
+
+    let spa_buf = unsafe { (*pw_buf).buffer };
+    if !spa_buf.is_null() && unsafe { (*spa_buf).n_datas } > 0 {
+        let spa_data = unsafe { &*(*spa_buf).datas };
+        let (chunk_off, chunk_size) = if !spa_data.chunk.is_null() {
+            let c = unsafe { &*spa_data.chunk };
+            (c.offset as usize, c.size as usize)
+        } else {
+            (0, spa_data.maxsize as usize)
+        };
+        if !spa_data.data.is_null() && chunk_size > 0 {
+            let off = chunk_off.min(spa_data.maxsize as usize);
+            let avail = (spa_data.maxsize as usize).saturating_sub(off);
+            let copy_len = chunk_size.min(avail);
+            if copy_len > 0 {
+                let pcm = unsafe {
+                    std::slice::from_raw_parts(spa_data.data.cast::<u8>().add(off), copy_len)
+                }
+                .to_vec();
+                let cfg = shared
+                    .negotiated
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or(AudioConfig {
+                        format: AudioSampleFormat::S16Le,
+                        sample_rate: 48_000,
+                        channels: 2,
+                    });
+                let seq = shared.seq.fetch_add(1, Ordering::Relaxed) + 1;
+                if let Ok(mut q) = shared.queue.lock() {
+                    if q.len() >= MAX_CAPTURE_CHUNKS {
+                        q.pop_front();
+                    }
+                    q.push_back(PipeWireAudioChunk {
+                        data: pcm,
+                        format: cfg.format,
+                        sample_rate: cfg.sample_rate,
+                        channels: cfg.channels,
+                        seq,
+                    });
+                }
+                shared.chunk_ready.notify_all();
+            }
+        }
+    }
+
+    unsafe {
+        (shared.lib.pw_stream_queue_buffer)(stream_raw, pw_buf);
+    }
+}
+
+/// PipeWire desktop audio monitor loopback capture stream (`stream.capture.sink=true`).
+pub struct PipeWireAudioCapture {
+    lib: &'static PipeWireLib,
+    thread_loop: *mut c_void,
+    context: *mut c_void,
+    core: *mut c_void,
+    stream: *mut c_void,
+    _hook: Box<SpaHook>,
+    _events: Box<PwStreamEvents>,
+    shared: Arc<AudioCaptureShared>,
+}
+
+unsafe impl Send for PipeWireAudioCapture {}
+
+impl PipeWireAudioCapture {
+    /// Capture desktop audio output (default sink monitor, or a specific `target_node`).
+    pub fn new(config: AudioConfig, target_node: Option<&str>) -> Result<Self, String> {
+        if config.sample_rate == 0 || config.channels == 0 {
+            return Err("invalid audio config: sample_rate and channels must be > 0".into());
+        }
+        let lib = PipeWireLib::load()?;
+        let shared = Arc::new(AudioCaptureShared {
+            lib,
+            stream_ptr: AtomicU64::new(0),
+            negotiated: Mutex::new(config),
+            queue: Mutex::new(VecDeque::with_capacity(MAX_CAPTURE_CHUNKS)),
+            chunk_ready: Condvar::new(),
+            error: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+        });
+
+        let loop_name = CString::new("anchor-pw-audio-cap").unwrap();
+        let thread_loop = unsafe { (lib.pw_thread_loop_new)(loop_name.as_ptr(), ptr::null()) };
+        if thread_loop.is_null() {
+            return Err("pw_thread_loop_new failed for audio capture".into());
+        }
+
+        let pw_loop = unsafe { (lib.pw_thread_loop_get_loop)(thread_loop) };
+        let context = unsafe { (lib.pw_context_new)(pw_loop, ptr::null_mut(), 0) };
+        if context.is_null() {
+            unsafe { (lib.pw_thread_loop_destroy)(thread_loop) };
+            return Err("pw_context_new failed for audio capture".into());
+        }
+
+        let core = unsafe { (lib.pw_context_connect)(context, ptr::null_mut(), 0) };
+        if core.is_null() {
+            unsafe {
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err("could not connect to PipeWire daemon for audio capture".into());
+        }
+
+        let mut props_string = format!(
+            "media.type=Audio media.category=Capture media.role=Music stream.capture.sink=true node.name=anchor_audio_capture node.description=\"Anchor Audio Capture\" audio.rate={} audio.channels={}",
+            config.sample_rate, config.channels
+        );
+        if let Some(target) = target_node.map(str::trim).filter(|s| !s.is_empty()) {
+            let escaped = target.replace('\\', "\\\\").replace('"', "\\\"");
+            props_string.push_str(&format!(" target.object=\"{escaped}\""));
+        }
+        let props_str = CString::new(props_string).map_err(|_| "invalid target_node string")?;
+        let props = unsafe { (lib.pw_properties_new_string)(props_str.as_ptr()) };
+        let stream_name = CString::new("Anchor Audio Capture").unwrap();
+        let stream = unsafe { (lib.pw_stream_new)(core, stream_name.as_ptr(), props) };
+        if stream.is_null() {
+            unsafe {
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err("pw_stream_new failed for audio capture".into());
+        }
+        shared.stream_ptr.store(stream as u64, Ordering::Release);
+
+        let mut hook = Box::new(SpaHook::default());
+        let events = Box::new(PwStreamEvents {
+            version: PW_VERSION_STREAM_EVENTS,
+            destroy: None,
+            state_changed: Some(on_pw_audio_capture_state_changed),
+            control_info: None,
+            io_changed: None,
+            param_changed: Some(on_pw_audio_capture_param_changed),
+            add_buffer: None,
+            remove_buffer: None,
+            process: Some(on_pw_audio_capture_process),
+            drained: None,
+            command: None,
+            trigger_done: None,
+        });
+
+        let user_data = Arc::as_ptr(&shared) as *mut c_void;
+        unsafe {
+            (lib.pw_stream_add_listener)(stream, hook.as_mut(), events.as_ref(), user_data);
+        }
+
+        let format_pod = build_audio_format_pod(config);
+        let params = [format_pod.as_ptr()];
+        let connect_rc = unsafe {
+            (lib.pw_stream_connect)(
+                stream,
+                SPA_DIRECTION_INPUT,
+                PW_ID_ANY,
+                PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+                params.as_ptr(),
+                params.len() as u32,
+            )
+        };
+        if connect_rc < 0 {
+            unsafe {
+                (lib.pw_stream_destroy)(stream);
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err(format!(
+                "pw_stream_connect failed for audio capture (rc={connect_rc})"
+            ));
+        }
+
+        let start_rc = unsafe { (lib.pw_thread_loop_start)(thread_loop) };
+        if start_rc < 0 {
+            unsafe {
+                (lib.pw_stream_disconnect)(stream);
+                (lib.pw_stream_destroy)(stream);
+                (lib.pw_core_disconnect)(core);
+                (lib.pw_context_destroy)(context);
+                (lib.pw_thread_loop_destroy)(thread_loop);
+            }
+            return Err(format!(
+                "pw_thread_loop_start failed for audio capture (rc={start_rc})"
+            ));
+        }
+
+        Ok(Self {
+            lib,
+            thread_loop,
+            context,
+            core,
+            stream,
+            _hook: hook,
+            _events: events,
+            shared,
+        })
+    }
+
+    /// Wait up to `timeout` for the next captured PCM audio chunk.
+    pub fn next_chunk(&mut self, timeout: Duration) -> Result<PipeWireAudioChunk, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self
+            .shared
+            .queue
+            .lock()
+            .map_err(|_| "PipeWire audio capture mutex poisoned")?;
+
+        loop {
+            if let Some(err) = self.shared.error.lock().ok().and_then(|g| g.clone()) {
+                return Err(err);
+            }
+            if let Some(chunk) = guard.pop_front() {
+                return Ok(chunk);
+            }
+            if self.shared.stopped.load(Ordering::Relaxed) {
+                return Err("PipeWire audio capture stopped".into());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("timed out waiting for PipeWire audio chunk".into());
+            }
+            let (new_guard, _) = self
+                .shared
+                .chunk_ready
+                .wait_timeout(guard, remaining)
+                .map_err(|_| "PipeWire audio capture condvar poisoned")?;
+            guard = new_guard;
+        }
+    }
+
+    /// Return the currently negotiated (or configured) audio format.
+    pub fn config(&self) -> AudioConfig {
+        self.shared
+            .negotiated
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(AudioConfig {
+                format: AudioSampleFormat::S16Le,
+                sample_rate: 48_000,
+                channels: 2,
+            })
+    }
+}
+
+impl Drop for PipeWireAudioCapture {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.chunk_ready.notify_all();
+        unsafe {
+            (self.lib.pw_thread_loop_stop)(self.thread_loop);
+            (self.lib.pw_thread_loop_lock)(self.thread_loop);
+            (self.lib.pw_stream_disconnect)(self.stream);
+            (self.lib.pw_stream_destroy)(self.stream);
+            (self.lib.pw_core_disconnect)(self.core);
+            (self.lib.pw_context_destroy)(self.context);
+            (self.lib.pw_thread_loop_unlock)(self.thread_loop);
+            (self.lib.pw_thread_loop_destroy)(self.thread_loop);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1631,5 +2416,91 @@ mod tests {
         if let Ok(lib) = PipeWireLib::load() {
             assert!(!lib._handle.is_null());
         }
+    }
+
+    #[test]
+    fn audio_format_pod_roundtrips_s16le_and_f32le() {
+        for cfg in [
+            AudioConfig {
+                format: AudioSampleFormat::S16Le,
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            AudioConfig {
+                format: AudioSampleFormat::F32Le,
+                sample_rate: 44_100,
+                channels: 2,
+            },
+        ] {
+            let pod = build_audio_format_pod(cfg);
+            assert!(pod.bytes.len().is_multiple_of(8));
+            assert_eq!(read_u32_ne(&pod.bytes, 4), Some(SPA_TYPE_OBJECT));
+            assert_eq!(read_u32_ne(&pod.bytes, 8), Some(SPA_TYPE_OBJECT_FORMAT));
+            assert_eq!(parse_spa_audio_format_pod(&pod.bytes), Some(cfg));
+        }
+    }
+
+    #[test]
+    fn audio_format_pod_choice_parses() {
+        let mut body = Vec::new();
+        push_u32(&mut body, SPA_TYPE_OBJECT_FORMAT);
+        push_u32(&mut body, SPA_PARAM_FORMAT);
+        push_prop_id(&mut body, SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_AUDIO);
+        push_prop_id(&mut body, SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW);
+        push_prop_choice_ids(
+            &mut body,
+            SPA_FORMAT_AUDIO_FORMAT,
+            SPA_CHOICE_ENUM,
+            &[SPA_AUDIO_FORMAT_S16_LE, SPA_AUDIO_FORMAT_F32_LE],
+        );
+        push_prop_int(&mut body, SPA_FORMAT_AUDIO_RATE, 48_000);
+        push_prop_int(&mut body, SPA_FORMAT_AUDIO_CHANNELS, 2);
+        let pod = wrap_object_pod(body);
+        assert!(pod.bytes.len().is_multiple_of(8));
+        assert_eq!(
+            parse_spa_audio_format_pod(&pod.bytes),
+            Some(AudioConfig {
+                format: AudioSampleFormat::S16Le,
+                sample_rate: 48_000,
+                channels: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn ring_buffer_push_drain_and_underrun_silence() {
+        let mut ring = AudioRingBuffer::new(16, 4);
+        assert_eq!(ring.capacity(), 16);
+        assert_eq!(ring.len(), 0);
+
+        ring.push(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(ring.len(), 8);
+
+        let mut out = [0xAAu8; 12];
+        let drained = ring.drain(&mut out);
+        assert_eq!(drained, 8);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]);
+        assert_eq!(ring.len(), 0);
+
+        // Complete underrun fills all silence.
+        out.fill(0xFF);
+        assert_eq!(ring.drain(&mut out), 0);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn ring_buffer_wraparound_and_frame_aligned_overflow() {
+        let mut ring = AudioRingBuffer::new(12, 4);
+        ring.push(&[1, 1, 1, 1, 2, 2, 2, 2]);
+        let mut out = [0u8; 4];
+        assert_eq!(ring.drain(&mut out), 4);
+        assert_eq!(out, [1, 1, 1, 1]);
+
+        // Push 12 bytes while 4 are still buffered -> drops oldest 4-byte frame.
+        ring.push(&[3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]);
+        assert_eq!(ring.len(), 12);
+        let mut full = [0u8; 12];
+        assert_eq!(ring.drain(&mut full), 12);
+        assert_eq!(full, [3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5]);
     }
 }
